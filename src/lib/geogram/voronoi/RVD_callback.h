@@ -55,6 +55,7 @@ namespace GEOGen {
 
 namespace GEO {
     class RVDVertexMap;
+    class RVDSimplifier;
     class Mesh;
 }
 
@@ -344,6 +345,8 @@ namespace GEO {
          *  the tetrahedra of the input volume mesh. They can be simplified
          *  and replaced by a single polygon. This implies simplifying the
          *  internal tetrahedron facets and using a mesh.
+         *  By default, the simplification is conforming, see
+         *  set_conforming_simplification().
          * \param[in] x true if Voronoi facets should be simplified,
          *  false otherwise.
          */
@@ -377,6 +380,49 @@ namespace GEO {
             } else {
                 simplify_boundary_facets_angle_threshold_ = 0.0;
             }
+        }
+
+        /**
+         * \brief Specifies whether the facet simplification should be
+         *  globally conforming.
+         * \details The simplification replaces each group of facets
+         *  (a Voronoi facet, or a region of the boundary) by a single
+         *  polygon, that keeps only the vertices where the border of the
+         *  group has a corner. If each polyhedron is simplified on its own,
+         *  a region that cannot be simplified in one polyhedron (non-manifold
+         *  border, region with holes, less than three corners...) leaves the
+         *  adjacent polyhedra with facets that do not match.
+         *  If this flag is set (default), the polyhedra are buffered until
+         *  the end of the traversal (i.e. until end() is called). Then
+         *  the vertices that need to be kept are determined globally, using
+         *  a vertex numbering shared by all the polyhedra, and finally the
+         *  polyhedra are simplified and the user callbacks
+         *  (begin_polyhedron(), begin_facet(), vertex() ...) are called.
+         *  Two adjacent polyhedra then always have exactly the same
+         *  vertices on their shared facet, and each polyhedron is a closed
+         *  surface (no hanging vertex). Non-convex facets are also
+         *  tessellated in a canonical way, so that adjacent polyhedra get
+         *  the same triangulation of their shared facet.
+         *  If not set, each polyhedron is simplified independently and the
+         *  user callbacks are called during the traversal, which uses less
+         *  memory but does not guarantee conformity.
+         * \param[in] x true if the simplification should be conforming,
+         *  false otherwise.
+         * \note Only taken into account if the simplification of the Voronoi
+         *  facets is enabled. Needs a unique symbolic id for the vertices
+         *  (same as BuildRVDMesh::set_generate_ids()).
+         */
+        void set_conforming_simplification(bool x) {
+            conforming_simplification_ = x;
+        }
+
+        /**
+         * \brief Tests whether the simplification is globally conforming.
+         * \retval true if the simplification is globally conforming
+         * \retval false otherwise
+         */
+        bool conforming_simplification() const {
+            return conforming_simplification_;
         }
 
         /**
@@ -470,6 +516,15 @@ namespace GEO {
          */
         virtual void process_polyhedron_mesh();
 
+        /**
+         * \brief Processes the polyhedra buffered by the conforming
+         *  simplification.
+         * \details Called by end(). It determines globally the vertices that
+         *  need to be kept, then calls process_polyhedron_mesh() for each
+         *  buffered polyhedron.
+         */
+        void flush_deferred_polyhedra();
+
     protected:
 
         index_t facet_seed_;
@@ -481,6 +536,7 @@ namespace GEO {
         bool simplify_boundary_facets_;
         double simplify_boundary_facets_angle_threshold_;
         bool tessellate_non_convex_facets_;
+        bool conforming_simplification_;
 
         bool use_mesh_;
         bool facet_is_skipped_;
@@ -491,6 +547,13 @@ namespace GEO {
         Attribute<index_t> mesh_facet_tet_;
         RVDVertexMap* vertex_map_;
         vector<index_t> base_current_facet_;
+
+        /** Vertex map shared by all the polyhedra (unique vertex ids) */
+        RVDVertexMap* conformity_vertex_map_;
+        /** Unique id of each vertex of mesh_ */
+        vector<index_t> mesh_vertex_gid_;
+        /** Facet simplification (conforming or not) */
+        RVDSimplifier* simplifier_;
     };
 
     /***************************************************************/
