@@ -386,13 +386,53 @@ namespace {
         CentroidalVoronoiTesselation CVT(&M_in, coord_index_t(dim));
         CVT.set_volumetric(true);
 
-        if(CmdLine::get_arg("poly:points_file") == "") {
+        const std::string points_file = CmdLine::get_arg("poly:points_file");
+        const bool user_points = (points_file != "");
 
+        if(!user_points) {
             Logger::div("Generate random samples");
-
             CVT.compute_initial_sampling(
                 CmdLine::get_arg_uint("remesh:nb_pts")
             );
+        } else {
+            Logger::div("Load samples");
+            if(!mesh_load(points_file, M_points)) {
+                return 1;
+            }
+            index_t nb_points = M_points.vertices.nb();
+            if(nb_points == 0) {
+                Logger::err("Poly") << points_file << ": no points"
+                                    << std::endl;
+                return 1;
+            }
+            if(M_points.vertices.dimension() < dim) {
+                Logger::err("Poly")
+                    << points_file << ": points have dimension "
+                    << M_points.vertices.dimension()
+                    << ", expected at least " << dim
+                    << std::endl;
+                return 1;
+            }
+            Logger::out("Poly") << nb_points << " points loaded from "
+                                << points_file << std::endl;
+            // The points are given to the CVT (and not directly to the
+            // Delaunay triangulation) because Lloyd_iterations() and
+            // Newton_iterations() optimize the points stored in the CVT.
+            // They are packed with the CVT dimension, in case the file
+            // has more coordinates per point.
+            std::vector<double> points(size_t(nb_points) * size_t(dim));
+            for(index_t v = 0; v < nb_points; ++v) {
+                const double* p = M_points.vertices.point_ptr(v);
+                for(index_t c = 0; c < dim; ++c) {
+                    points[size_t(v) * size_t(dim) + size_t(c)] = p[c];
+                }
+            }
+            CVT.set_points(nb_points, points.data());
+        }
+
+        // The points of poly:points_file are left as is, unless
+        // poly:optimize_points is set (generated points are always optimized).
+        if(!user_points || CmdLine::get_arg_bool("poly:optimize_points")) {
 
             Logger::div("Optimize sampling");
 
@@ -415,14 +455,17 @@ namespace {
             }
 
             CVT.set_progress_logger(nullptr);
-        } else {
-            if(!mesh_load(CmdLine::get_arg("poly:points_file"), M_points)) {
-                return 1;
-            }
-            CVT.delaunay()->set_vertices(
-                M_points.vertices.nb(), M_points.vertices.point_ptr(0)
-            );
         }
+
+        if(CVT.nb_points() == 0) {
+            Logger::err("Poly") << "No points" << std::endl;
+            return 1;
+        }
+
+        // Lloyd_iterations() and Newton_iterations() update the points stored
+        // in the CVT, but the Delaunay triangulation used by the RVD may
+        // still hold the ones of a previous step: give it the final points.
+        CVT.delaunay()->set_vertices(CVT.nb_points(), CVT.embedding(0));
 
         CVT.RVD()->set_exact_predicates(true);
         {
@@ -539,6 +582,16 @@ int main(int argc, char** argv) {
         CmdLine::import_arg_group("co3ne");
         CmdLine::import_arg_group("tet");
         CmdLine::import_arg_group("poly");
+
+        if(!CmdLine::arg_is_declared("poly:optimize_points")) {
+            CmdLine::declare_arg(
+                "poly:optimize_points", false,
+                "optimize the points of poly:points_file with Lloyd and "
+                "Newton iterations (opt:nb_Lloyd_iter, opt:nb_Newton_iter), "
+                "as is done for the generated points. Note that the CVT "
+                "has a uniform density: local sizes tend to equalize."
+            );
+        }
 
         std::vector<std::string> filenames;
 
