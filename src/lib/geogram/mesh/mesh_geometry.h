@@ -386,6 +386,35 @@ namespace GEO {
     void GEOGRAM_API normalize_embedding_area(Mesh& M);
 
     /**
+     * \brief Computes a sizing field from the tetrahedra of a mesh.
+     * \details If this function is used, then
+     *  CentroidalVoronoiTesselation (volumetric mode) generates Voronoi
+     *  cells whose size follows the local size of the tetrahedra of \p M.
+     *  The local size h(v) of a vertex v is the median of the lengths of
+     *  the edges of the tetrahedra incident to v, smoothed by averaging it
+     *  with the sizes of the neighbors of v (the median is much less noisy
+     *  than the average length, in particular around flat tetrahedra).
+     *  The density is stored in \p M%'s vertices weights. For a CVT in
+     *  dimension d, the density of the optimal sampling is proportional to
+     *  density^(d/(d+2)), thus a cell size h is obtained with a density
+     *  proportional to h^(-(d+2)) (here d=3). The density is normalized by
+     *  the geometric mean of the sizes, so that it does not depend on the
+     *  scale of \p M. Cells that are not tetrahedra are ignored.
+     *  This needs to be done before creating the CVT, since the weights
+     *  are taken into account by the restricted Voronoi diagram if they
+     *  are defined when it is created.
+     * \param[in,out] M the mesh
+     * \param[in] dim number of coordinates used to measure the lengths,
+     *  or 0 to use all the coordinates of the vertices
+     * \param[in] nb_smoothing number of smoothing passes
+     * \return true on success, false if the sizes could not be computed
+     *  (no tetrahedra), in which case the weights are not modified
+     */
+    bool GEOGRAM_API compute_volumetric_sizing_field(
+        Mesh& M, coord_index_t dim = 0, index_t nb_smoothing = 2
+    );
+
+    /**
      * \brief Computes the volume of a cell in a mesh.
      * \param[in] M a const reference to the mesh
      * \param[in] c the index of the cell

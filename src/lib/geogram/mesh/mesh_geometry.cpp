@@ -321,6 +321,138 @@ namespace GEO {
         }
     }
 
+    bool compute_volumetric_sizing_field(
+        Mesh& M, coord_index_t dim, index_t nb_smoothing
+    ) {
+        if(dim == 0) {
+            dim = coord_index_t(M.vertices.dimension());
+        }
+
+        // -(d+2), for tetrahedra (d=3)
+        const double exponent = -5.0;
+
+        const index_t nv = M.vertices.nb();
+
+        // Number of (tetrahedron, edge) incidences of each vertex, and
+        // position of its first length in the array of lengths.
+        std::vector<index_t> nb_edges(nv, 0);
+        for(index_t c: M.cells) {
+            if(M.cells.type(c) != MESH_TET) {
+                continue;
+            }
+            for(index_t lv = 0; lv < 4; ++lv) {
+                nb_edges[M.cells.vertex(c, lv)] += 3;
+            }
+        }
+        std::vector<size_t> first(size_t(nv) + 1, 0);
+        for(index_t v = 0; v < nv; ++v) {
+            first[v + 1] = first[v] + size_t(nb_edges[v]);
+        }
+
+        // Lengths of the edges incident to each vertex
+        std::vector<double> length(first[nv], 0.0);
+        {
+            std::vector<index_t> cur(nv, 0);
+            for(index_t c: M.cells) {
+                if(M.cells.type(c) != MESH_TET) {
+                    continue;
+                }
+                for(index_t lv1 = 0; lv1 < 4; ++lv1) {
+                    for(index_t lv2 = lv1 + 1; lv2 < 4; ++lv2) {
+                        index_t v1 = M.cells.vertex(c, lv1);
+                        index_t v2 = M.cells.vertex(c, lv2);
+                        double l = Geom::distance(
+                            M.vertices.point_ptr(v1),
+                            M.vertices.point_ptr(v2),
+                            dim
+                        );
+                        length[first[v1] + cur[v1]] = l;
+                        ++cur[v1];
+                        length[first[v2] + cur[v2]] = l;
+                        ++cur[v2];
+                    }
+                }
+            }
+        }
+
+        // Local size: median of the lengths, in log scale
+        std::vector<double> logh(nv, 0.0);
+        double mean_logh = 0.0;
+        index_t nb_used = 0;
+        for(index_t v = 0; v < nv; ++v) {
+            if(nb_edges[v] == 0) {
+                continue;
+            }
+            double* b = &length[first[v]];
+            double* e = b + nb_edges[v];
+            double* m = b + (nb_edges[v] / 2);
+            std::nth_element(b, m, e);
+            if(*m <= 0.0) {
+                // Degenerate tetrahedra only, ignore this vertex
+                nb_edges[v] = 0;
+                continue;
+            }
+            logh[v] = ::log(*m);
+            mean_logh += logh[v];
+            ++nb_used;
+        }
+        if(nb_used == 0) {
+            Logger::warn("Sizing")
+                << "Could not compute the sizes of the mesh"
+                << std::endl;
+            return false;
+        }
+        mean_logh /= double(nb_used);
+        for(index_t v = 0; v < nv; ++v) {
+            if(nb_edges[v] == 0) {
+                logh[v] = mean_logh;
+            }
+        }
+
+        // Smoothing: each size is averaged with the ones of its neighbors
+        std::vector<double> sum(nv);
+        std::vector<double> count(nv);
+        for(index_t iter = 0; iter < nb_smoothing; ++iter) {
+            for(index_t v = 0; v < nv; ++v) {
+                sum[v] = logh[v];
+                count[v] = 1.0;
+            }
+            for(index_t c: M.cells) {
+                if(M.cells.type(c) != MESH_TET) {
+                    continue;
+                }
+                for(index_t lv1 = 0; lv1 < 4; ++lv1) {
+                    for(index_t lv2 = lv1 + 1; lv2 < 4; ++lv2) {
+                        index_t v1 = M.cells.vertex(c, lv1);
+                        index_t v2 = M.cells.vertex(c, lv2);
+                        sum[v1] += logh[v2];
+                        sum[v2] += logh[v1];
+                        count[v1] += 1.0;
+                        count[v2] += 1.0;
+                    }
+                }
+            }
+            for(index_t v = 0; v < nv; ++v) {
+                logh[v] = sum[v] / count[v];
+            }
+        }
+
+        // Density = size^(-(d+2)), normalized by the geometric mean of sizes
+        Attribute<double> weight(M.vertices.attributes(), "weight");
+        double min_w = 1e300;
+        double max_w = 0.0;
+        for(index_t v = 0; v < nv; ++v) {
+            double w = ::exp(exponent * (logh[v] - mean_logh));
+            weight[v] = w;
+            min_w = std::min(min_w, w);
+            max_w = std::max(max_w, w);
+        }
+        Logger::out("Sizing")
+            << "Density from mesh sizes: ratio max/min = "
+            << max_w / min_w << std::endl;
+        return true;
+    }
+
     double mesh_cell_volume(
         const Mesh& M, index_t c
     ) {

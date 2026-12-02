@@ -383,6 +383,24 @@ namespace {
             dim = spec_dim;
         }
 
+        // The restricted Voronoi diagram looks for the density (vertex
+        // attribute "weight") when it is created, thus it needs to be defined
+        // before creating the CVT.
+        if(CmdLine::get_arg_bool("poly:preserve_sizing")) {
+            if(M_in.vertices.attributes().is_defined("weight")) {
+                Logger::warn("Poly")
+                    << "poly:preserve_sizing overrides the vertex attribute "
+                    << "\"weight\" of the input mesh"
+                    << std::endl;
+            }
+            compute_volumetric_sizing_field(M_in, coord_index_t(dim));
+        } else if(M_in.vertices.attributes().is_defined("weight")) {
+            Logger::out("Poly")
+                << "Using vertex attribute \"weight\" of the input mesh "
+                << "as density"
+                << std::endl;
+        }
+
         CentroidalVoronoiTesselation CVT(&M_in, coord_index_t(dim));
         CVT.set_volumetric(true);
 
@@ -588,8 +606,19 @@ int main(int argc, char** argv) {
                 "poly:optimize_points", false,
                 "optimize the points of poly:points_file with Lloyd and "
                 "Newton iterations (opt:nb_Lloyd_iter, opt:nb_Newton_iter), "
-                "as is done for the generated points. Note that the CVT "
-                "has a uniform density: local sizes tend to equalize."
+                "as is done for the generated points. Unless "
+                "poly:preserve_sizing is set, the CVT has a uniform density "
+                "and the local sizes tend to equalize."
+            );
+        }
+
+        if(!CmdLine::arg_is_declared("poly:preserve_sizing")) {
+            CmdLine::declare_arg(
+                "poly:preserve_sizing", false,
+                "use the local size of the tetrahedral mesh as a density for "
+                "the Lloyd and Newton iterations, so that the size of the "
+                "cells follows the size of the mesh (instead of being "
+                "uniform)"
             );
         }
 

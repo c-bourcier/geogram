@@ -783,39 +783,197 @@ namespace {
             LOCKS& locks_;
         };
 
+        /**
+         * \brief Implementation class for volumetric Lloyd relaxation
+         *  with a density.
+         * \details To be used as a template argument
+         *    to RVD::for_each_tetrahedron().
+         *  The density is piecewise linear: it is interpolated from the
+         *  weights attached to the vertices of the mesh. Each integration
+         *  tetrahedron is included in a tetrahedron of the mesh (it is
+         *  generated from the intersection between a Voronoi cell and a
+         *  tetrahedron of the mesh), thus the density is linear over it
+         *  and the integrals below are exact.
+         *
+         * Computes for each RVD cell:
+         * - mg[v] (integral of the density times the position)
+         * - m[v]  (integral of the density)
+         * \tparam LOCKS locking policy
+         *   (can be one of Process::SpinLockArray, NoLocks)
+         */
+        template <class LOCKS>
+        class ComputeCentroidsVolumetricWeighted {
+        public:
+            /**
+             * \brief Constructs a ComputeCentroidsVolumetricWeighted.
+             * \param[out] mg where to store the weighted centroids
+             * \param[out] m where to store the weighted masses
+             * \param[in] locks the array of locks
+             *  (or NoLocks in single thread mode)
+             */
+            ComputeCentroidsVolumetricWeighted(
+                double* mg,
+                double* m,
+#ifdef GEO_DETERMINISTIC
+                DeterministicIndexedAccu* master_g,
+                DeterministicIndexedAccu* master_m,
+#endif
+                LOCKS& locks
+            ) :
+                mg_(mg),
+                m_(m),
+#ifdef GEO_DETERMINISTIC
+                master_g_(master_g),
+                master_m_(master_m),
+#endif
+                locks_(locks) {
+            }
+
+            /**
+             * \brief The callback called for each integration simplex.
+             * \param[in] v index of current center vertex
+             * \param[in] v_adj (unused here)
+             * \param[in] t (unused here)
+             * \param[in] t_adj (unused here)
+             * \param[in] q0 , q1 , q2 , q3 the four vertices (with their
+             *  weights) of the current integration simplex
+             */
+            void operator() (
+                index_t v, index_t v_adj,
+                index_t t, index_t t_adj,
+                const Vertex& q0,
+                const Vertex& q1,
+                const Vertex& q2,
+                const Vertex& q3
+            ) const {
+                geo_argused(v_adj);
+                geo_argused(t);
+                geo_argused(t_adj);
+                const double* p[4] = {
+                    q0.point(), q1.point(), q2.point(), q3.point()
+                };
+                const double w[4] = {
+                    q0.weight(), q1.weight(), q2.weight(), q3.weight()
+                };
+                const double vol = Geom::tetra_volume<DIM>(
+                    p[0], p[1], p[2], p[3]
+                );
+                const double sum_w = w[0] + w[1] + w[2] + w[3];
+
+                // Integral of the density: vol * (mean of the weights)
+                const double cur_m = vol * sum_w / 4.0;
+
+                // Integral of density * x (for a density that is linear on
+                // the tetrahedron, with barycentric coordinates l_a):
+                //   sum_a sum_b w_a x_b int(l_a l_b)
+                //   = vol/20 * ( (sum_a w_a) (sum_b x_b) + sum_a w_a x_a )
+                double cur_Vg[DIM];
+                for(coord_index_t c = 0; c < DIM; ++c) {
+                    double sum_x = p[0][c] + p[1][c] + p[2][c] + p[3][c];
+                    double sum_wx =
+                        w[0] * p[0][c] + w[1] * p[1][c] +
+                        w[2] * p[2][c] + w[3] * p[3][c];
+                    cur_Vg[c] = (vol / 20.0) * (sum_w * sum_x + sum_wx);
+                }
+#ifdef GEO_DETERMINISTIC
+                if(master_m_ != nullptr) {
+                    master_m_->emplace_back(v, cur_m);
+                    for(coord_index_t c = 0; c < DIM; c++) {
+                        master_g_->emplace_back(v * DIM + c, cur_Vg[c]);
+                    }
+                    return;
+                }
+#endif
+                locks_.acquire_spinlock(v);
+                m_[v] += cur_m;
+                double* cur_mg_out = mg_ + v * DIM;
+                for(coord_index_t c = 0; c < DIM; c++) {
+                    cur_mg_out[c] += cur_Vg[c];
+                }
+                locks_.release_spinlock(v);
+            }
+
+        private:
+            double* mg_;
+            double* m_;
+#ifdef GEO_DETERMINISTIC
+            DeterministicIndexedAccu* master_g_;
+            DeterministicIndexedAccu* master_m_;
+#endif
+            LOCKS& locks_;
+        };
+
         void compute_centroids_in_volume(double* mg, double* m) override {
             create_threads();
             if(nb_parts() == 0) {
                 if(master_ != nullptr) {
+                    if(has_weights_) {
 #ifdef GEO_DETERMINISTIC
-                    RVD_.for_each_tetrahedron(
-                        ComputeCentroidsVolumetric<Process::SpinLockArray>(
-                            mg, m, RVD_.delaunay(), master_g_, master_m_,
-                            master_->spinlocks_
-                        )
-                    );
+                        RVD_.for_each_tetrahedron(
+                            ComputeCentroidsVolumetricWeighted<
+                                Process::SpinLockArray
+                            >(
+                                mg, m, master_g_, master_m_,
+                                master_->spinlocks_
+                            )
+                        );
 #else
-                    RVD_.for_each_tetrahedron(
-                        ComputeCentroidsVolumetric<Process::SpinLockArray>(
-                            mg, m, RVD_.delaunay(), master_->spinlocks_
-                        )
-                    );
+                        RVD_.for_each_tetrahedron(
+                            ComputeCentroidsVolumetricWeighted<
+                                Process::SpinLockArray
+                            >(
+                                mg, m, master_->spinlocks_
+                            )
+                        );
 #endif
+                    } else {
+#ifdef GEO_DETERMINISTIC
+                        RVD_.for_each_tetrahedron(
+                            ComputeCentroidsVolumetric<Process::SpinLockArray>(
+                                mg, m, RVD_.delaunay(), master_g_, master_m_,
+                                master_->spinlocks_
+                            )
+                        );
+#else
+                        RVD_.for_each_tetrahedron(
+                            ComputeCentroidsVolumetric<Process::SpinLockArray>(
+                                mg, m, RVD_.delaunay(), master_->spinlocks_
+                            )
+                        );
+#endif
+                    }
                 } else {
                     NoLocks nolocks;
+                    if(has_weights_) {
 #ifdef GEO_DETERMINISTIC
-                    RVD_.for_each_tetrahedron(
-                        ComputeCentroidsVolumetric<NoLocks>(
-                            mg, m, RVD_.delaunay(), nullptr, nullptr, nolocks
-                        )
-                    );
+                        RVD_.for_each_tetrahedron(
+                            ComputeCentroidsVolumetricWeighted<NoLocks>(
+                                mg, m, nullptr, nullptr, nolocks
+                            )
+                        );
 #else
-                    RVD_.for_each_tetrahedron(
-                        ComputeCentroidsVolumetric<NoLocks>(
-                            mg, m, RVD_.delaunay(), nolocks
-                        )
-                    );
+                        RVD_.for_each_tetrahedron(
+                            ComputeCentroidsVolumetricWeighted<NoLocks>(
+                                mg, m, nolocks
+                            )
+                        );
 #endif
+                    } else {
+#ifdef GEO_DETERMINISTIC
+                        RVD_.for_each_tetrahedron(
+                            ComputeCentroidsVolumetric<NoLocks>(
+                                mg, m, RVD_.delaunay(), nullptr, nullptr,
+                                nolocks
+                            )
+                        );
+#else
+                        RVD_.for_each_tetrahedron(
+                            ComputeCentroidsVolumetric<NoLocks>(
+                                mg, m, RVD_.delaunay(), nolocks
+                            )
+                        );
+#endif
+                    }
                 }
             } else {
                 thread_mode_ = MT_LLOYD;
@@ -1333,39 +1491,242 @@ namespace {
             const GenRestrictedVoronoiDiagram& RVD_;
         };
 
+        /**
+         * \brief Implementation class for volumetric CVT function and
+         *  gradient computation, with a density.
+         * \details To be used as a template argument
+         *    to RVD::for_each_tetrahedron().
+         *  The CVT function is the integral over the domain of
+         *  density(x) * |x - seed(x)|^2, where the density is piecewise
+         *  linear (interpolated from the weights attached to the vertices of
+         *  the mesh). Contrary to ComputeCVTFuncGradVolumetric, that
+         *  connects the seed to the facets of the cells (and is thus only
+         *  exact for a constant density), the integration tetrahedra
+         *  here are included in the tetrahedra of the mesh. The integrals
+         *  are thus exact, and the gradient is the exact gradient of the
+         *  function (this is required by Newton iterations):
+         *    gradient(seed) = 2 * (m * seed - mg)
+         *  where m is the integral of the density over the Voronoi cell
+         *  and mg the integral of density(x) * x.
+         *
+         * Computes for each RVD cell:
+         * - g (gradient)
+         * - f (CVT energy)
+         * \tparam LOCKS locking policy
+         *    (can be one of Process::SpinLockArray, NoLocks)
+         */
+        template <class LOCKS>
+        class ComputeCVTFuncGradVolumetricWeighted {
+        public:
+            /**
+             * \brief Constructs a ComputeCVTFuncGradVolumetricWeighted.
+             * \param[in] RVD the restricted Voronoi diagram
+             * \param[out] f the computed function value
+             * \param[out] g the computed gradient of f,
+             *  allocated by caller, and managed
+             *  by caller
+             * \param[in] locks the array of locks
+             *  (or NoLocks in single thread mode)
+             */
+            ComputeCVTFuncGradVolumetricWeighted(
+                const GenRestrictedVoronoiDiagram& RVD,
+                double& f,
+                double* g,
+#ifdef GEO_DETERMINISTIC
+                DeterministicIndexedAccu* master_f,
+                DeterministicIndexedAccu* master_g,
+#endif
+                LOCKS& locks
+            ) :
+                f_(f),
+                g_(g),
+#ifdef GEO_DETERMINISTIC
+                master_f_(master_f),
+                master_g_(master_g),
+#endif
+                locks_(locks),
+                RVD_(RVD) {
+            }
+
+            /**
+             * \brief The callback called for each integration simplex.
+             * \param[in] v index of current center vertex
+             * \param[in] v_adj (unused here)
+             * \param[in] t (unused here)
+             * \param[in] t_adj (unused here)
+             * \param[in] q0 , q1 , q2 , q3 the four vertices (with their
+             *  weights) of the current integration simplex
+             */
+            void operator() (
+                index_t v, index_t v_adj,
+                index_t t, index_t t_adj,
+                const Vertex& q0,
+                const Vertex& q1,
+                const Vertex& q2,
+                const Vertex& q3
+            ) const {
+                geo_argused(v_adj);
+                geo_argused(t);
+                geo_argused(t_adj);
+                const double* s = RVD_.delaunay()->vertex_ptr(v);
+                const double* p[4] = {
+                    q0.point(), q1.point(), q2.point(), q3.point()
+                };
+                const double w[4] = {
+                    q0.weight(), q1.weight(), q2.weight(), q3.weight()
+                };
+                const double vol = Geom::tetra_volume<DIM>(
+                    p[0], p[1], p[2], p[3]
+                );
+                const double sum_w = w[0] + w[1] + w[2] + w[3];
+
+                // Integral of the density, and of density * x
+                // (see ComputeCentroidsVolumetricWeighted)
+                const double cur_m = vol * sum_w / 4.0;
+                double cur_g[DIM];
+                for(coord_index_t c = 0; c < DIM; ++c) {
+                    double sum_x = p[0][c] + p[1][c] + p[2][c] + p[3][c];
+                    double sum_wx =
+                        w[0] * p[0][c] + w[1] * p[1][c] +
+                        w[2] * p[2][c] + w[3] * p[3][c];
+                    double cur_mg = (vol / 20.0) * (sum_w * sum_x + sum_wx);
+                    cur_g[c] = 2.0 * (cur_m * s[c] - cur_mg);
+                }
+
+                // Integral of density(x) * |x - s|^2. With y_a = p_a - s and
+                // l_a the barycentric coordinates, it is:
+                //  sum_{a,b,c} w_a (y_b . y_c) int(l_a l_b l_c)
+                // where int(l_a l_b l_c) is vol/120 if a,b,c are different,
+                // vol/60 if two of them are equal, vol/20 if they are equal.
+                double D[4][4];
+                for(index_t a = 0; a < 4; ++a) {
+                    for(index_t b = a; b < 4; ++b) {
+                        double d = 0.0;
+                        for(coord_index_t c = 0; c < DIM; ++c) {
+                            d += (p[a][c] - s[c]) * (p[b][c] - s[c]);
+                        }
+                        D[a][b] = d;
+                        D[b][a] = d;
+                    }
+                }
+                double fi = 0.0;
+                for(index_t a = 0; a < 4; ++a) {
+                    for(index_t b = 0; b < 4; ++b) {
+                        for(index_t c = 0; c < 4; ++c) {
+                            double k = 1.0;
+                            if(a == b && b == c) {
+                                k = 6.0;
+                            } else if(a == b || b == c || a == c) {
+                                k = 2.0;
+                            }
+                            fi += k * w[a] * D[b][c];
+                        }
+                    }
+                }
+                fi *= (vol / 120.0);
+
+#ifdef GEO_DETERMINISTIC
+                if(master_f_ != nullptr) {
+                    master_f_->emplace_back(v, fi);
+                    for(coord_index_t c = 0; c < DIM; ++c) {
+                        master_g_->emplace_back(v * DIM + c, cur_g[c]);
+                    }
+                    return;
+                }
+#endif
+                f_ += fi;
+                double* g_out = g_ + v * DIM;
+                locks_.acquire_spinlock(v);
+                for(coord_index_t c = 0; c < DIM; ++c) {
+                    g_out[c] += cur_g[c];
+                }
+                locks_.release_spinlock(v);
+            }
+
+            double& f_;
+            double* g_;
+#ifdef GEO_DETERMINISTIC
+            DeterministicIndexedAccu* master_f_;
+            DeterministicIndexedAccu* master_g_;
+#endif
+            LOCKS& locks_;
+            const GenRestrictedVoronoiDiagram& RVD_;
+        };
+
         void compute_CVT_func_grad_in_volume(double& f, double* g) override {
             create_threads();
             if(nb_parts() == 0) {
                 if(master_ != nullptr) {
+                    if(has_weights_) {
 #ifdef GEO_DETERMINISTIC
-                    RVD_.for_each_volumetric_integration_simplex(
-                        ComputeCVTFuncGradVolumetric<Process::SpinLockArray>(
-                            RVD_, f, g, master_f_, master_g_,
-                            master_->spinlocks_
-                        )
-                    );
+                        RVD_.for_each_tetrahedron(
+                            ComputeCVTFuncGradVolumetricWeighted<
+                                Process::SpinLockArray
+                            >(
+                                RVD_, f, g, master_f_, master_g_,
+                                master_->spinlocks_
+                            )
+                        );
 #else
-                    RVD_.for_each_volumetric_integration_simplex(
-                        ComputeCVTFuncGradVolumetric<Process::SpinLockArray>(
-                            RVD_, f, g, master_->spinlocks_
-                        )
-                    );
+                        RVD_.for_each_tetrahedron(
+                            ComputeCVTFuncGradVolumetricWeighted<
+                                Process::SpinLockArray
+                            >(
+                                RVD_, f, g, master_->spinlocks_
+                            )
+                        );
 #endif
+                    } else {
+#ifdef GEO_DETERMINISTIC
+                        RVD_.for_each_volumetric_integration_simplex(
+                            ComputeCVTFuncGradVolumetric<
+                                Process::SpinLockArray
+                            >(
+                                RVD_, f, g, master_f_, master_g_,
+                                master_->spinlocks_
+                            )
+                        );
+#else
+                        RVD_.for_each_volumetric_integration_simplex(
+                            ComputeCVTFuncGradVolumetric<
+                                Process::SpinLockArray
+                            >(
+                                RVD_, f, g, master_->spinlocks_
+                            )
+                        );
+#endif
+                    }
                 } else {
                     NoLocks nolocks;
+                    if(has_weights_) {
 #ifdef GEO_DETERMINISTIC
-                    RVD_.for_each_volumetric_integration_simplex(
-                        ComputeCVTFuncGradVolumetric<NoLocks>(
-                            RVD_, f, g, nullptr, nullptr, nolocks
-                        )
-                    );
+                        RVD_.for_each_tetrahedron(
+                            ComputeCVTFuncGradVolumetricWeighted<NoLocks>(
+                                RVD_, f, g, nullptr, nullptr, nolocks
+                            )
+                        );
 #else
-                    RVD_.for_each_volumetric_integration_simplex(
-                        ComputeCVTFuncGradVolumetric<NoLocks>(
-                            RVD_, f, g, nolocks
-                        )
-                    );
+                        RVD_.for_each_tetrahedron(
+                            ComputeCVTFuncGradVolumetricWeighted<NoLocks>(
+                                RVD_, f, g, nolocks
+                            )
+                        );
 #endif
+                    } else {
+#ifdef GEO_DETERMINISTIC
+                        RVD_.for_each_volumetric_integration_simplex(
+                            ComputeCVTFuncGradVolumetric<NoLocks>(
+                                RVD_, f, g, nullptr, nullptr, nolocks
+                            )
+                        );
+#else
+                        RVD_.for_each_volumetric_integration_simplex(
+                            ComputeCVTFuncGradVolumetric<NoLocks>(
+                                RVD_, f, g, nolocks
+                            )
+                        );
+#endif
+                    }
                 }
             } else {
                 thread_mode_ = MT_NEWTON;
