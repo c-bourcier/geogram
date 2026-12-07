@@ -321,7 +321,7 @@ namespace GEOGen {
 
         // Phase III: Triangulate hole.
         triangulate_hole<DIM>(
-            delaunay, i, j, symbolic,
+            mesh, delaunay, i, j, symbolic,
             first_conflict_t, first_conflict_e,
             new_v
         );
@@ -866,6 +866,126 @@ namespace GEOGen {
     }
 
     /**
+     * \brief Recomputes the coordinates of a new vertex from its symbolic
+     *  representation if the ones computed by interpolation are inconsistent.
+     * \details The coordinates of a new vertex are computed by interpolating
+     *  between the two extremities of the clipped edge, using the signed
+     *  distances to the bisector. If the edge is (almost) contained in the
+     *  bisector (degenerate configuration, for instance seeds on a regular
+     *  lattice), the interpolation parameter is meaningless, and the error is
+     *  propagated to all the vertices that are later computed from this one.
+     *  The vertices that are the intersection of three planes (bisectors
+     *  and/or the plane of a facet of the tetrahedron) are recomputed by
+     *  solving the 3x3 linear system, if the interpolated vertex is not on
+     *  these planes, and if the system is well-conditioned. Vertices that
+     *  are on the intersection of two facets of the tetrahedron and a
+     *  bisector are not modified.
+     * \param[in] mesh the tetrahedral mesh
+     * \param[in] delaunay the Delaunay triangulation (the seeds)
+     * \param[in] i index of the seed of the cell
+     * \param[in,out] v the vertex to be fixed (3d only)
+     */
+    void repair_vertex_geometry(
+        const Mesh* mesh, const Delaunay* delaunay,
+        index_t i, GEOGen::Vertex& v
+    ) {
+        const GEOGen::SymbolicVertex& sv = v.sym();
+        index_t nbf = sv.nb_boundary_facets();
+        index_t nbi = sv.nb_bisectors();
+        if(nbf > 1 || nbf + nbi != 3) {
+            return;
+        }
+        const double* pi = delaunay->vertex_ptr(i);
+        // Equations a.y = b, with y = x - pi
+        double a[3][3];
+        double b[3];
+        index_t n = 0;
+        for(index_t k = 0; k < nbi; ++k) {
+            const double* pk = delaunay->vertex_ptr(sv.bisector(signed_index_t(k)));
+            double sq = 0.0;
+            for(index_t c = 0; c < 3; ++c) {
+                a[n][c] = pk[c] - pi[c];
+                sq += a[n][c] * a[n][c];
+            }
+            b[n] = 0.5 * sq;
+            ++n;
+        }
+        if(nbf == 1) {
+            index_t f = sv.boundary_facet(0);
+            index_t t = f / 4;
+            index_t lf = f % 4;
+            const double* q0 = mesh->vertices.point_ptr(mesh->cells.tet_vertex(
+                t, GEO::MeshCells::local_tet_facet_vertex_index(lf, 0)
+            ));
+            const double* q1 = mesh->vertices.point_ptr(mesh->cells.tet_vertex(
+                t, GEO::MeshCells::local_tet_facet_vertex_index(lf, 1)
+            ));
+            const double* q2 = mesh->vertices.point_ptr(mesh->cells.tet_vertex(
+                t, GEO::MeshCells::local_tet_facet_vertex_index(lf, 2)
+            ));
+            double u[3], w[3];
+            for(index_t c = 0; c < 3; ++c) {
+                u[c] = q1[c] - q0[c];
+                w[c] = q2[c] - q0[c];
+            }
+            a[n][0] = u[1] * w[2] - u[2] * w[1];
+            a[n][1] = u[2] * w[0] - u[0] * w[2];
+            a[n][2] = u[0] * w[1] - u[1] * w[0];
+            b[n] = 0.0;
+            for(index_t c = 0; c < 3; ++c) {
+                b[n] += a[n][c] * (q0[c] - pi[c]);
+            }
+            ++n;
+        }
+        double* x = const_cast<double*>(v.point());
+        double y[3] = {x[0] - pi[0], x[1] - pi[1], x[2] - pi[2]};
+        double scale = ::sqrt(y[0]*y[0] + y[1]*y[1] + y[2]*y[2]);
+        double norm[3];
+        bool need_fix = false;
+        for(index_t r = 0; r < 3; ++r) {
+            norm[r] = ::sqrt(
+                a[r][0]*a[r][0] + a[r][1]*a[r][1] + a[r][2]*a[r][2]
+            );
+            if(norm[r] == 0.0) {
+                return;
+            }
+            double res = ::fabs(
+                a[r][0]*y[0] + a[r][1]*y[1] + a[r][2]*y[2] - b[r]
+            ) / norm[r];
+            if(res > 1e-8 * (scale + 1e-300)) {
+                need_fix = true;
+            }
+        }
+        if(!need_fix) {
+            return;
+        }
+        // Cramer's rule
+        auto det3 = [](const double m[3][3]) {
+            return
+                m[0][0] * (m[1][1]*m[2][2] - m[1][2]*m[2][1]) -
+                m[0][1] * (m[1][0]*m[2][2] - m[1][2]*m[2][0]) +
+                m[0][2] * (m[1][0]*m[2][1] - m[1][1]*m[2][0]);
+        };
+        double D = det3(a);
+        if(::fabs(D) < 1e-6 * norm[0] * norm[1] * norm[2]) {
+            return; // ill-conditioned, keep the interpolated vertex
+        }
+        double sol[3];
+        for(index_t c = 0; c < 3; ++c) {
+            double m[3][3];
+            for(index_t r = 0; r < 3; ++r) {
+                for(index_t cc = 0; cc < 3; ++cc) {
+                    m[r][cc] = (cc == c) ? b[r] : a[r][cc];
+                }
+            }
+            sol[c] = det3(m) / D;
+        }
+        for(index_t c = 0; c < 3; ++c) {
+            x[c] = pi[c] + sol[c];
+        }
+    }
+
+    /**
      * \brief Triangulates the conflict zone.
      * \details Creates the triangles radiating from \p new_v and
      * attached to the border of the conflict zone, indicated by \p t and \p e.
@@ -885,7 +1005,7 @@ namespace GEOGen {
      */
     template <index_t DIM>
     index_t triangulate_hole(
-        const Delaunay* delaunay,
+        const Mesh* mesh, const Delaunay* delaunay,
         index_t i, index_t j, bool symbolic,
         index_t t1, index_t t1ebord,
         index_t v_in
@@ -922,6 +1042,11 @@ namespace GEOGen {
                     triangle_dual(triangle_adjacent(t, e)).sym(),
                     j
                 );
+                if(DIM == 3 && !symbolic_is_surface_) {
+                    repair_vertex_geometry(
+                        mesh, delaunay, i, triangle_dual(new_t)
+                    );
+                }
             }
 
             //   Connect new triangle to triangle on the other
